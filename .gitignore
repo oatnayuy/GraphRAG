@@ -1,0 +1,14 @@
+.venv/
+.idea/
+docs/
+
+__pycache__/
+*.py[cod]
+
+.env
+.env.*
+!.env.example
+
+data/chroma/
+
+.DS_Store
