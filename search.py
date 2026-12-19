@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Protocol
+from typing import Protocol, overload
 
 from extract_graph import _extract_json_text
 from graph_store import (
@@ -24,6 +24,33 @@ class EntityVectorStoreProtocol(Protocol):
 
 
 # ---------------------------------------------------------------------------
+# contexts 收集
+#
+# RAGAS 评估需要 retrieved_contexts: list[str]——也就是"喂给 LLM 的每一条独立证据"。
+# 我们把 GraphRAG 真实用到的三类证据都拆成独立字符串：原文 chunk、图谱三元组、
+# 社区摘要。这样 RAGAS 的 context precision / recall 才能反映 GraphRAG 的全部检索
+# 收益，而不是只看原文 chunk（那样体现不出图谱和社区摘要的价值）。
+# ---------------------------------------------------------------------------
+
+
+def _triples_to_context(triples: list[GraphTriple]) -> str:
+    lines = [
+        f"{t.source} -[{t.relation}]-> {t.target}"
+        + (f"（{t.evidence}）" if t.evidence else "")
+        for t in triples
+    ]
+    return "图谱关系:\n" + "\n".join(lines)
+
+
+def _report_to_context(report: CommunityReport) -> str:
+    findings = "；".join(report.key_findings) if report.key_findings else ""
+    parts = [f"社区[{report.title}]摘要: {report.summary}"]
+    if findings:
+        parts.append(f"关键发现: {findings}")
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # Local Search
 # ---------------------------------------------------------------------------
 
@@ -32,6 +59,38 @@ LOCAL_SEARCH_SYSTEM_PROMPT = (
     "实体卡片、与实体相关的关系、所属社区的背景摘要、以及原始文本片段。"
     "请优先使用给定证据，不要编造来源；如果证据不足，请直接说明。"
 )
+
+
+@overload
+def local_search(
+    *,
+    question: str,
+    llm_client: SiliconFlowClient,
+    entity_vector_store: EntityVectorStoreProtocol,
+    graph_store: Neo4jGraphStore,
+    seed_top_k: int = ...,
+    hops: int = ...,
+    triple_limit: int = ...,
+    embedding_dimensions: int | None = ...,
+    return_contexts: bool = False,
+) -> str:
+    ...
+
+
+@overload
+def local_search(
+    *,
+    question: str,
+    llm_client: SiliconFlowClient,
+    entity_vector_store: EntityVectorStoreProtocol,
+    graph_store: Neo4jGraphStore,
+    seed_top_k: int = ...,
+    hops: int = ...,
+    triple_limit: int = ...,
+    embedding_dimensions: int | None = ...,
+    return_contexts: bool = True,
+) -> tuple[str, list[str]]:
+    ...
 
 
 def local_search(
@@ -44,7 +103,8 @@ def local_search(
     hops: int = 1,
     triple_limit: int = 30,
     embedding_dimensions: int | None = None,
-) -> str:
+    return_contexts: bool = False,
+) -> str | tuple[str, list[str]]:
     """Local Search：围绕具体实体的局部问答。
 
     流程：
@@ -53,6 +113,8 @@ def local_search(
     3. 反查关系涉及的原文 chunk
     4. 组装"实体卡 + 关系列表 + 社区摘要 + 原文"四区上下文
     5. LLM 生成答案
+
+    return_contexts=True 时额外返回拆分后的证据列表，供 RAGAS 评估用。
     """
 
     logger.info(
@@ -161,7 +223,16 @@ def local_search(
     logger.info("Local 阶段 6/6: LLM 生成答案")
     answer = llm_client.chat(messages, temperature=0.0)
     logger.info("Local Search 完成: answer_chars=%s", len(answer))
-    return answer
+
+    if not return_contexts:
+        return answer
+
+    contexts: list[str] = [chunk.text for chunk in chunks]
+    all_triples = [triple for nb in neighborhoods for triple in nb.triples]
+    if all_triples:
+        contexts.append(_triples_to_context(all_triples))
+    contexts.extend(_report_to_context(report) for report in community_reports)
+    return answer, contexts
 
 
 def _count_unique_triples(neighborhoods: list[EntityNeighborhood]) -> int:
@@ -271,18 +342,22 @@ def global_search(
     graph_store: Neo4jGraphStore,
     min_score: int = 30,
     max_reports_in_reduce: int = 10,
-) -> str:
+    return_contexts: bool = False,
+) -> str | tuple[str, list[str]]:
     """Global Search：聚合性、主题性问题。
 
     Map-Reduce 范式：
     - Map：对每份社区报告让 LLM 评分 + 写部分答案
     - Reduce：把高分部分答案拼起来让 LLM 综合
+
+    return_contexts=True 时额外返回参与 reduce 的部分答案列表，供 RAGAS 评估用。
     """
 
     reports = graph_store.list_community_reports()
     logger.info("Global 候选社区报告: %s", len(reports))
     if not reports:
-        return "图谱中尚未生成社区报告，无法执行 Global Search。请先运行 ingest。"
+        msg = "图谱中尚未生成社区报告，无法执行 Global Search。请先运行 ingest。"
+        return (msg, []) if return_contexts else msg
 
     partial_answers: list[tuple[int, int, str]] = []  # (cid, score, text)
     for report in reports:
@@ -296,7 +371,8 @@ def global_search(
             logger.info("Map 命中: cid=%s score=%s", report.community_id, score)
 
     if not partial_answers:
-        return "没有任何社区报告与该问题足够相关，可能问题与文档主题无关或文档尚未充分覆盖。"
+        msg = "没有任何社区报告与该问题足够相关，可能问题与文档主题无关或文档尚未充分覆盖。"
+        return (msg, []) if return_contexts else msg
 
     partial_answers.sort(key=lambda item: item[1], reverse=True)
     selected = partial_answers[:max_reports_in_reduce]
@@ -311,7 +387,12 @@ def global_search(
             "content": f"问题：{question}\n\n来自各社区的部分答案：\n{reduce_payload}",
         },
     ]
-    return llm_client.chat(messages, temperature=0.0)
+    answer = llm_client.chat(messages, temperature=0.0)
+
+    if not return_contexts:
+        return answer
+    contexts = [text for _cid, _score, text in selected]
+    return answer, contexts
 
 
 def _map_one_report(
@@ -386,19 +467,23 @@ def drift_search(
     triple_limit: int = 20,
     min_score: int = 30,
     embedding_dimensions: int | None = None,
-) -> str:
+    return_contexts: bool = False,
+) -> str | tuple[str, list[str]]:
     """简化版 DRIFT：用 Global 找方向，再对方向里的关键实体做 Local。
 
     完整版 DRIFT 是迭代式：Global → 子问题 → Local → 检查是否充分 → 再迭代。
     这里只做一轮，足够展示"先粗后细、由全局漂移到局部"的思路。
+
+    return_contexts=True 时额外返回全局 + 局部两部分证据，供 RAGAS 评估用。
     """
 
     logger.info("DRIFT 阶段 1: Global Search")
-    global_answer = global_search(
+    global_answer, global_contexts = global_search(
         question=question,
         llm_client=llm_client,
         graph_store=graph_store,
         min_score=min_score,
+        return_contexts=True,
     )
 
     logger.info("DRIFT 阶段 2: 提取关键实体")
@@ -448,7 +533,14 @@ def drift_search(
             ),
         },
     ]
-    return llm_client.chat(messages, temperature=0.0)
+    answer = llm_client.chat(messages, temperature=0.0)
+
+    if not return_contexts:
+        return answer
+    # DRIFT 的证据 = 全局视角（社区部分答案）+ 局部细节（关键实体邻域）
+    contexts = list(global_contexts)
+    contexts.extend(f"实体[{name}]的图谱邻域:\n{detail}" for name, detail in local_findings)
+    return answer, contexts
 
 
 def _extract_key_entities(

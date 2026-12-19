@@ -7,3 +7,14 @@ dependencies = [
     "neo4j>=5",
     "networkx>=3.2",
 ]
+
+[project.optional-dependencies]
+# RAGAS 评估依赖较重（会拉入 langchain、datasets 等），单独分组。
+# 安装：uv sync --extra eval  或  pip install -e ".[eval]"
+eval = [
+    "ragas>=0.2,<0.3",
+    "langchain>=0.3,<0.4",
+    "langchain-community>=0.3,<0.4",
+    "langchain-core>=0.3,<0.4",
+    "langchain-openai>=0.2,<0.4",
+]

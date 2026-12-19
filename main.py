@@ -45,6 +45,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     query_parser.add_argument("--top-k", type=int, help="覆盖 .env 中的 TOP_K。")
 
+    eval_parser = subparsers.add_parser(
+        "evaluate",
+        help="用 RAGAS 评估检索质量（faithfulness / answer_relevancy / context_precision / context_recall）。",
+    )
+    eval_parser.add_argument(
+        "--dataset",
+        type=Path,
+        help="评估集 jsonl 路径，覆盖 .env 中的 EVAL_DATASET_PATH。",
+    )
+    eval_parser.add_argument(
+        "--mode",
+        choices=["local", "global", "drift"],
+        default=None,
+        help="强制所有样本用同一模式；不指定则用每条样本自带的 mode 字段（缺省 local）。",
+    )
+
     return parser
 
 
@@ -130,6 +146,25 @@ def main(argv: list[str] | None = None) -> int:
                     embedding_dimensions=settings.siliconflow_embedding_dimensions,
                 )
             print(answer)
+            return 0
+
+        if args.command == "evaluate":
+            from evaluation import evaluate_dataset, load_eval_dataset
+
+            dataset_path = args.dataset or settings.eval_dataset_path
+            dataset = load_eval_dataset(dataset_path)
+            if args.mode is not None:
+                dataset = [{**item, "mode": args.mode} for item in dataset]
+
+            result = evaluate_dataset(
+                dataset=dataset,
+                settings=settings,
+                llm_client=llm_client,
+                entity_vector_store=entity_vector_store,
+                graph_store=graph_store,
+            )
+            print("\n===== RAGAS 评估结果 =====")
+            print(result)
             return 0
 
         parser.error(f"未知命令: {args.command}")

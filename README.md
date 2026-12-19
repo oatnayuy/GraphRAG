@@ -1,12 +1,90 @@
-# GraphRAG 学习项目
+# GraphRAG
 
-一个**用于学习 GraphRAG 概念**的最小可运行实现
+同一篇故事里，“陆向晚是谁？”和“星海科技为什么衰败？”需要不同的证据。这个 Python 学习项目用 [一篇虚构故事](data/sample_docs/starsea.md) 演示如何把 Markdown 转成知识图谱，再分别从实体、社区和两者的组合中找答案。
 
----
+| 查询方式 | 适合的问题 | 证据来源 |
+| --- | --- | --- |
+| `local` | 某个人、组织或产品与谁有关？ | Chroma 定位种子实体，Neo4j 展开邻居和关系并回查原文 |
+| `global` | 哪些事件推动了整个故事？ | 逐份读取社区报告，筛选相关回答再汇总 |
+| `drift` | 如何把全局原因定位到具体的人和事？ | 先做全局检索，再围绕关键实体展开一轮局部检索 |
 
-## 一、核心流程
+[运行示例](#运行示例) · [评测检索质量](#评测检索质量) · [建图与检索流程](#建图与检索流程) · [常用配置](#常用配置)
 
-### 索引阶段（`python main.py ingest`）
+## 运行示例
+
+使用 Python 3.12 或更高版本和 uv。先运行离线单元测试，检查切分、配置、实体抽取和检索逻辑。单元测试不需要 Neo4j 或模型密钥。
+
+```bash
+uv sync --frozen
+uv run --frozen python -m unittest discover -s tests
+```
+
+### 配置数据库和模型
+
+首次运行时将 [.env.example](.env.example) 复制为 `.env`，已有配置时保留原文件。填写 `SILICONFLOW_API_KEY`、`SILICONFLOW_CHAT_MODEL`、`SILICONFLOW_EMBEDDING_MODEL` 和 `NEO4J_PASSWORD`。请把注释放在单独一行，配置读取器会保留值末尾的文字。
+
+可以使用已有的 Neo4j 5 实验实例。若使用 Docker，在终端中将 `NEO4J_PASSWORD` 设为与 `.env` 一致的密码，然后执行以下命令。
+
+```bash
+docker run -d --name graphrag-neo4j \
+  -p 127.0.0.1:7474:7474 -p 127.0.0.1:7687:7687 \
+  -e "NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:?请先设置数据库密码}" neo4j:5
+```
+
+默认通过 `bolt://localhost:7687` 连接 Neo4j，向量保存在 `data/chroma/`。入库、问答和评测都会调用配置的外部模型服务，首次运行建议使用自带样本。
+
+### 入库和提问
+
+```bash
+uv run --frozen python main.py ingest
+uv run --frozen python main.py query "陆向晚是谁？他和林夏有什么关系？" --mode local
+uv run --frozen python main.py query "这个故事的核心冲突是什么？" --mode global
+uv run --frozen python main.py query "星海科技为什么会衰败？" --mode drift
+```
+
+在 [Neo4j Browser](http://localhost:7474) 运行以下查询，可以检查实体归属和社区报告。
+
+```cypher
+MATCH (e:Entity) RETURN e.name, e.community_id ORDER BY e.community_id;
+MATCH (c:Community) RETURN c.id, c.title, c.summary;
+```
+
+切换文档时，调整 `DOCS_DIR` 和 `DOC_FILES`。需要从头建图时，建议使用独立的空 Neo4j 实例并更换 `CHROMA_DIR`，避免旧索引影响结果或误删其他数据。
+
+## 评测检索质量
+
+入库后可以运行 [RAGAS 评测](evaluation.py)。[示例集](data/sample_docs/starsea_evalset.jsonl) 包含 12 道题，每条记录需要 `question` 和 `ground_truth`，可选的 `mode` 默认为 `local`。
+
+```bash
+uv sync --frozen --extra eval
+uv run --frozen --extra eval python main.py evaluate
+```
+
+默认按每道题的模式运行。要在同一题集上比较三种模式，可执行以下命令。评测会额外调用裁判模型，建议先用 `--dataset` 指定一个小样本文件。
+
+```bash
+for mode in local global drift
+do
+  uv run --frozen --extra eval python main.py evaluate --mode "$mode"
+done
+```
+
+| 指标 | 检查内容 |
+| --- | --- |
+| `faithfulness` | 回答中的断言有多少能从检索证据中得到支持 |
+| `answer_relevancy` | 回答与问题的相关性 |
+| `context_precision` | 与参考答案相关的证据是否排在前面 |
+| `context_recall` | 参考答案中的信息有多少能由检索证据覆盖 |
+
+[检索代码](search.py) 在 `return_contexts=True` 时同时返回回答和证据。证据可以来自原文、图谱三元组或社区摘要。没有召回内容时，评测器会放入一条空结果提示，分析分数时应单独检查这些样本。
+
+## 代码导读
+
+从 [命令入口](main.py) 进入 [入库流程](pipeline.py)，依次查看 [文档切分](chunking.py)、[实体与关系抽取](extract_graph.py)、[图存储](graph_store.py)、[社区划分](community.py) 和 [向量存储](vector_store.py)。检索时可以对照下面的流程图阅读 [三种搜索实现](search.py)。
+
+## 建图与检索流程
+
+### 索引阶段
 
 ```
 原始 Markdown
@@ -21,9 +99,9 @@
    完成
 ```
 
-7 步全部跑完，一篇几千字的文档大约 30~90 秒（取决于 LLM 速度），花费几分钱。
+实体和关系由模型抽取。更换模型、切分方式或社区参数后，图结构与回答可能变化。
 
-### 查询阶段（`python main.py query "..." --mode ...`）
+### 查询阶段
 
 #### Local Search（本地搜索）
 
@@ -84,11 +162,11 @@ style LLM fill: #fff3cd
 问题
   ↓ 取所有社区报告
   ↓ Map：让 LLM 对每份报告评分 + 写部分答案
-  ↓ 过滤低分（< GLOBAL_MIN_SCORE）
+  ↓ 过滤低于 GLOBAL_MIN_SCORE 的答案
   ↓ Reduce：把高分部分答案拼起来让 LLM 综合
 ```
 
-不查图、不查向量，只用预生成的社区报告。
+查询只读取 Neo4j 里预先生成的社区报告，无需实时计算问题向量。
 
 详细流程：
 
@@ -101,7 +179,7 @@ flowchart TD
     LoopMap --> MapCall[LLM 评分 + 写部分答案<br/>search.py: _map_one_report<br/>返回 score 0-100, partial_answer]
     MapCall --> LoopMap
     LoopMap -- 全部完成 --> Partials[partial_answers 集合]
-    Partials --> Filter[过滤 score >= GLOBAL_MIN_SCORE]
+    Partials --> Filter[保留达到评分阈值的答案]
     Filter --> Sort[按 score 降序]
     Sort --> TopN[取前 max_reports_in_reduce 个]
     TopN --> Concat[拼成 reduce 输入文本]
@@ -170,157 +248,11 @@ style Final fill: #fff3cd
 style GS fill: #cfe2ff
 ```
 
-> 三种模式 LLM 调用次数对比：
-> - Local：2 次（1 embedding + 1 chat）
-> - Global：N+1 次（N 个社区 Map + 1 Reduce）
-> - DRIFT：N+3 次（Global 全过程 + 抽实体 + embedding + 综合）
->
-> Local 是默认推荐，Global/DRIFT 只在真正需要全局视角时用。
-
----
-
-## 二、目录结构
-
-```
-.
-├── data/
-│   ├── chroma/             # 向量库本地持久化（自动创建）
-│   └── sample_docs/
-│       └── starsea.md      # 用于演示的虚构故事文档
-├── tests/                  # 单元测试
-│
-├── chunking.py             # Markdown 切分
-├── community.py            # 社区检测 + LLM 摘要生成
-├── config.py               # 配置加载（读 .env）
-├── documents.py            # Markdown 读取
-├── extract_graph.py        # chunk → 实体关系抽取 prompt
-├── graph_store.py          # Neo4j 读写：实体/关系/社区/邻居
-├── llm_client.py           # 硅基流动 API 封装
-├── main.py                 # CLI 入口
-├── models.py               # 数据类：Chunk / Entity / Relation 等
-├── pipeline.py             # ingest 编排
-├── search.py               # Local / Global / DRIFT 查询
-└── vector_store.py         # Chroma 封装（chunks + entities 两套 collection）
-```
-
----
-
-## 三、环境准备
-
-### 依赖
-
-- Python ≥ 3.12
-- Neo4j（本地或远程，5.x 即可）
-- 硅基流动 API Key（或任何 OpenAI 兼容的服务，改 `llm_client.py` 即可）
-
-### 安装
-
-```bash
-uv sync
-# 或 pip install -e .
-```
-
-### 配置 `.env`
-
-参考 `.env.example` 复制一份：
-
-```bash
-cp .env.example .env
-```
-
-最少需要改动的几项：
-
-```env
-SILICONFLOW_API_KEY=你的_api_key
-SILICONFLOW_CHAT_MODEL=你的聊天模型           # 推荐 Qwen2.5-72B 或同等水平
-SILICONFLOW_EMBEDDING_MODEL=Qwen/Qwen3-Embedding-8B
-NEO4J_PASSWORD=你的_neo4j_密码
-
-DOCS_DIR=data/sample_docs                      # 用项目内置样本
-DOC_FILES=starsea.md
-```
-
-### 启动 Neo4j
-
-最快的方式：
-
-```bash
-docker run -d \
-  --name neo4j \
-  -p 7474:7474 -p 7687:7687 \
-  -e NEO4J_AUTH=neo4j/你的密码 \
-  neo4j:5
-```
-
-浏览器访问 `http://localhost:7474` 验证。
-
----
-
-## 四、使用方式
-
-### 1. 入库
-
-```bash
-python main.py ingest
-```
-
-成功后会看到类似：
-
-```
-入库完成: documents=1, chunks=8, extracted_chunks=8, failed_extractions=0,
-         communities=4, community_reports=4, entities_vectorized=42
-```
-
-可以在 Neo4j Browser 里查看：
-
-```cypher
-// 看图结构
-MATCH (n) RETURN n LIMIT 200
-
-// 按社区上色（在 Browser UI 里给 Entity 按 community_id 上色）
-MATCH (e:Entity) RETURN e.name, e.community_id ORDER BY e.community_id
-
-// 看社区报告
-MATCH (c:Community) RETURN c.id, c.title, c.summary
-```
-
-### 2. 三种查询模式
-
-```bash
-# Local：实体定位
-python main.py query "陆向晚是谁？他和林夏什么关系？" --mode local
-
-# Global：全局聚合
-python main.py query "这个故事的核心冲突是什么？" --mode global
-
-# DRIFT：全局 + 细节
-python main.py query "星海科技为什么会衰败？" --mode drift
-```
-
-### 3. 重新入库
-
-如果改了文档内容或抽取 prompt，需要清空旧数据：
-
-```cypher
-// 在 Neo4j Browser 执行
-MATCH (n) DETACH DELETE n
-```
-
-```bash
-# 清 Chroma
-rm -rf data/chroma
-
-# 重跑 ingest
-python main.py ingest
-```
-
----
-
-## 五、配置项详解
+## 常用配置
 
 | 变量                     | 默认                  | 说明                           |
 |------------------------|---------------------|------------------------------|
-| `CHUNK_SIZE`           | 1200                | 切分长度。太小关系被切断，太大 LLM 抽取漏      |
+| `CHUNK_SIZE`           | 1200                | 切分长度。过短可能切断关系，过长可能遗漏实体      |
 | `CHUNK_OVERLAP`        | 150                 | 切分重叠                         |
 | `TOP_K`                | 5                   | Local Search 取几个种子实体         |
 | `GRAPH_HOPS`           | 1                   | Local/DRIFT 扩展邻居跳数（1~2）      |
@@ -329,67 +261,20 @@ python main.py ingest
 | `EMBEDDING_BATCH_SIZE` | 32                  | embedding 接口的批次大小            |
 | `CHROMA_COLLECTION`    | `graphrag_chunks`   | chunk 向量 collection 名        |
 | `ENTITY_COLLECTION`    | `graphrag_entities` | 实体向量 collection 名（Local 入口用） |
+| `EVAL_DATASET_PATH`    | `data/sample_docs/starsea_evalset.jsonl` | RAGAS 评估集路径 |
+| `EVAL_CHAT_MODEL`      | 复用 chat 模型       | RAGAS 裁判模型，建议用较强模型        |
+| `EVAL_MAX_WORKERS`     | 2                   | RAGAS 并发数，限流时调小            |
 
 ---
 
-## 六、学习路径建议
-
-如果你是为了学习 GraphRAG 概念，建议按以下顺序读代码：
-
-1. **`models.py`**（10 分钟）—— 看清楚数据有哪些类型，建立心智模型
-2. **`extract_graph.py`**（15 分钟）—— 看 LLM 如何把文本抽成实体+关系
-3. **`graph_store.py`**（30 分钟）—— 看 Neo4j 里图是怎么组织的（Entity、RELATED_TO、Community 三类节点/关系）
-4. **`community.py`**（20 分钟）—— Louvain 怎么用、社区摘要 prompt 怎么写
-5. **`search.py`**（45 分钟，最重要）—— Local / Global / DRIFT 三种模式的实现差别
-6. **`pipeline.py`**（15 分钟）—— 看 ingest 的步骤编排
-
-跑通三种查询模式后，观察这几个细节会很有收获：
-
-- Local 和 Global 的**上下文构造**完全不同（Local 有结构化卡片 + 原文，Global 只有部分答案）
-- DRIFT 实际上是 **Global + Local 的串联**，没有引入新的检索机制，只是流程编排
-- 社区报告**只在 index 时生成一次**，查询时直接读 → Global Search 才能秒级响应
-
----
-
-## 七、设计上的取舍
+## 设计取舍
 
 | 决策    | 选择                     | 为什么                                  |
 |-------|------------------------|--------------------------------------|
 | 关系类型  | 统一用 `RELATED_TO`，语义放属性 | 避免 LLM 输出任意字符串污染 Neo4j schema        |
 | 实体消歧  | 只做 lowercase + 空白归一    | 简单可控，学习目的足够；生产可加向量相似度合并              |
-| 社区算法  | Louvain（networkx 内置）   | 零额外依赖；微软用的 Leiden 需要 igraph，价值在层次化社区 |
+| 社区算法  | Louvain（networkx 内置）   | 直接使用 NetworkX 内置算法 |
 | 社区层次  | 单层                     | 一篇文档体现不出层次化价值                        |
 | 实体向量库 | 单独 collection          | 跟 chunk 向量库隔离，避免互相干扰                 |
 | 实体描述  | 不抽取                    | 简化抽取 prompt；实体向量只用 name+type         |
 | DRIFT | 简化为一轮                  | 完整迭代版工作量大，一轮已能展示核心思路                 |
-
----
-
-## 八、常见问题
-
-**Q: ingest 卡住或失败？**
-
-- 看日志里在哪一步卡住。LLM 调用慢是正常的，单 chunk 抽取一般 5~15 秒
-- 实体关系抽取阶段单 chunk 失败会自动跳过，看 `failed_extractions` 数
-
-**Q: Local Search 找不到种子实体？**
-
-- 确认 ingest 最后一步 `实体向量化完成: 实体数=X` 数量大于 0
-- 在 Neo4j 里 `MATCH (e:Entity) RETURN count(e)` 验证
-
-**Q: Global Search 输出"没有任何社区报告相关"？**
-
-- 检查 `MATCH (c:Community) RETURN c` 是否有结果
-- 调低 `GLOBAL_MIN_SCORE`（如 20），让更多社区参与 Reduce
-
-**Q: 社区检测只识别出 1~2 个社区？**
-
-- 文档太短或实体关联过于密集，全图就一个连通分量
-- 试试更复杂的文档，或者调整抽取 prompt 提取更细粒度的实体
-
----
-
-## License
-
-MIT
-

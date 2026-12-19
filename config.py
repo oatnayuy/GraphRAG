@@ -41,6 +41,9 @@ class Settings:
     log_level: str
     siliconflow_timeout: float
     siliconflow_max_retries: int
+    eval_dataset_path: Path
+    eval_chat_model: str
+    eval_max_workers: int
 
 
 def load_settings(
@@ -112,6 +115,14 @@ def load_settings(
             raw.get("SILICONFLOW_MAX_RETRIES"),
             default=2,
             name="SILICONFLOW_MAX_RETRIES",
+        ),
+        eval_dataset_path=Path(
+            raw.get("EVAL_DATASET_PATH", "data/sample_docs/starsea_evalset.jsonl")
+        ).expanduser(),
+        # 评估器默认复用主 chat 模型；想用更强的模型当裁判可以单独设 EVAL_CHAT_MODEL。
+        eval_chat_model=raw.get("EVAL_CHAT_MODEL") or raw["SILICONFLOW_CHAT_MODEL"],
+        eval_max_workers=_int_value(
+            raw.get("EVAL_MAX_WORKERS"), default=2, name="EVAL_MAX_WORKERS"
         ),
     )
 
