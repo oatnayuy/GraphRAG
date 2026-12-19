@@ -1,66 +1,71 @@
 # GraphRAG
 
-同一篇故事里，“陆向晚是谁？”和“星海科技为什么衰败？”需要不同的证据。这个 Python 学习项目用 [一篇虚构故事](data/sample_docs/starsea.md) 演示如何把 Markdown 转成知识图谱，再分别从实体、社区和两者的组合中找答案。
+GraphRAG is a Python reference implementation of graph-based retrieval-augmented generation. It builds a knowledge graph from Markdown documents, stores entities and relationships in Neo4j, and indexes text and entity embeddings in Chroma.
 
-| 查询方式 | 适合的问题 | 证据来源 |
+The [sample story](data/sample_docs/starsea.md) follows a fictional technology company from its founding to its acquisition. The three retrieval modes use different evidence to answer questions about the same events.
+
+| Mode | Example question | Evidence |
 | --- | --- | --- |
-| `local` | 某个人、组织或产品与谁有关？ | Chroma 定位种子实体，Neo4j 展开邻居和关系并回查原文 |
-| `global` | 哪些事件推动了整个故事？ | 逐份读取社区报告，筛选相关回答再汇总 |
-| `drift` | 如何把全局原因定位到具体的人和事？ | 先做全局检索，再围绕关键实体展开一轮局部检索 |
+| `local` | Who designed NebulaCore? | Entity neighborhoods, relationships, community summaries, and source passages |
+| `global` | What was the central conflict in the story? | Partial answers from the most relevant community reports |
+| `drift` | How did the founders’ decisions contribute to the company’s decline? | A global answer supplemented by one round of graph exploration around key entities |
 
-[运行示例](#运行示例) · [评测检索质量](#评测检索质量) · [建图与检索流程](#建图与检索流程) · [常用配置](#常用配置)
+[Quick start](#quick-start) · [Evaluation](#evaluation) · [Indexing and retrieval](#indexing-and-retrieval) · [Configuration](#configuration) · [Design trade-offs](#design-trade-offs)
 
-## 运行示例
+## Quick start
 
-使用 Python 3.12 或更高版本和 uv。先运行离线单元测试，检查切分、配置、实体抽取和检索逻辑。单元测试不需要 Neo4j 或模型密钥。
+Use Python 3.12 or later and `uv`. Run the following commands from the repository root to install the locked dependencies and test document splitting, configuration, graph extraction, and retrieval. The unit tests run offline without a Neo4j instance or model credentials.
 
 ```bash
 uv sync --frozen
 uv run --frozen python -m unittest discover -s tests
 ```
 
-### 配置数据库和模型
+### Configure the database and models
 
-首次运行时将 [.env.example](.env.example) 复制为 `.env`，已有配置时保留原文件。填写 `SILICONFLOW_API_KEY`、`SILICONFLOW_CHAT_MODEL`、`SILICONFLOW_EMBEDDING_MODEL` 和 `NEO4J_PASSWORD`。请把注释放在单独一行，配置读取器会保留值末尾的文字。
+If `.env` does not exist, copy [.env.example](.env.example) to `.env`. Set `SILICONFLOW_API_KEY`, `SILICONFLOW_CHAT_MODEL`, `SILICONFLOW_EMBEDDING_MODEL`, and `NEO4J_PASSWORD`. Place comments on separate lines because the [configuration parser](config.py) treats inline comments as part of the value. Environment variables take precedence over the file.
 
-可以使用已有的 Neo4j 5 实验实例。若使用 Docker，在终端中将 `NEO4J_PASSWORD` 设为与 `.env` 一致的密码，然后执行以下命令。
+Use a dedicated Neo4j 5 instance for the sample. To start one with Docker, export `NEO4J_PASSWORD` in your shell with the same value as in `.env`, then run the following command.
 
 ```bash
 docker run -d --name graphrag-neo4j \
   -p 127.0.0.1:7474:7474 -p 127.0.0.1:7687:7687 \
-  -e "NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:?请先设置数据库密码}" neo4j:5
+  -e "NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD first}" neo4j:5
 ```
 
-默认通过 `bolt://localhost:7687` 连接 Neo4j，向量保存在 `data/chroma/`。入库、问答和评测都会调用配置的外部模型服务，首次运行建议使用自带样本。
+The default Neo4j endpoint is `bolt://localhost:7687`. Chroma persists its collections in `data/chroma/`.
 
-### 入库和提问
+> [!NOTE]
+> Ingestion, queries, and evaluation send content to the configured external model service and may incur charges. Start with the supplied sample. The story, prompts, and evaluation data are in Chinese. For the English queries below, choose chat and embedding models that support both languages.
+
+### Index the sample and run queries
 
 ```bash
 uv run --frozen python main.py ingest
-uv run --frozen python main.py query "陆向晚是谁？他和林夏有什么关系？" --mode local
-uv run --frozen python main.py query "这个故事的核心冲突是什么？" --mode global
-uv run --frozen python main.py query "星海科技为什么会衰败？" --mode drift
+uv run --frozen python main.py query "Who designed NebulaCore?" --mode local
+uv run --frozen python main.py query "What was the central conflict in the story?" --mode global
+uv run --frozen python main.py query "How did the founders' decisions contribute to the company's decline?" --mode drift
 ```
 
-在 [Neo4j Browser](http://localhost:7474) 运行以下查询，可以检查实体归属和社区报告。
+Check `failed_extractions` in the ingestion summary. The pipeline continues after individual extraction failures, so a completed run can leave gaps in the graph. Inspect entity assignments and reports in [Neo4j Browser](http://localhost:7474) with these Cypher queries.
 
 ```cypher
 MATCH (e:Entity) RETURN e.name, e.community_id ORDER BY e.community_id;
 MATCH (c:Community) RETURN c.id, c.title, c.summary;
 ```
 
-切换文档时，调整 `DOCS_DIR` 和 `DOC_FILES`。需要从头建图时，建议使用独立的空 Neo4j 实例并更换 `CHROMA_DIR`，避免旧索引影响结果或误删其他数据。
+To index another corpus, set `DOCS_DIR` and provide a comma-separated list of file names in `DOC_FILES`. Set `DOC_FILES=` to include every top-level Markdown file in that directory. For a clean rebuild, use an empty, dedicated Neo4j instance and a new `CHROMA_DIR`. This keeps previous indexes separate and protects unrelated data.
 
-## 评测检索质量
+## Evaluation
 
-入库后可以运行 [RAGAS 评测](evaluation.py)。[示例集](data/sample_docs/starsea_evalset.jsonl) 包含 12 道题，每条记录需要 `question` 和 `ground_truth`，可选的 `mode` 默认为 `local`。
+After indexing the story, install the optional evaluation dependencies and run the [RAGAS evaluator](evaluation.py). The [sample dataset](data/sample_docs/starsea_evalset.jsonl) contains 12 questions. Each record requires `question` and `ground_truth`. The optional `mode` field defaults to `local`.
 
 ```bash
 uv sync --frozen --extra eval
 uv run --frozen --extra eval python main.py evaluate
 ```
 
-默认按每道题的模式运行。要在同一题集上比较三种模式，可执行以下命令。评测会额外调用裁判模型，建议先用 `--dataset` 指定一个小样本文件。
+By default, the evaluator uses each record’s assigned mode. The sample assigns eight questions to local search and four to global search. To compare all three modes on the same questions, override the assignment with `--mode`. Evaluation makes additional calls to a judge model. Use `--dataset` with a small subset to check the configuration before a full comparison.
 
 ```bash
 for mode in local global drift
@@ -69,212 +74,110 @@ do
 done
 ```
 
-| 指标 | 检查内容 |
+| Metric | What it measures |
 | --- | --- |
-| `faithfulness` | 回答中的断言有多少能从检索证据中得到支持 |
-| `answer_relevancy` | 回答与问题的相关性 |
-| `context_precision` | 与参考答案相关的证据是否排在前面 |
-| `context_recall` | 参考答案中的信息有多少能由检索证据覆盖 |
+| `faithfulness` | The proportion of claims in the answer supported by the retrieved evidence |
+| `answer_relevancy` | How closely the answer addresses the question |
+| `context_precision` | How highly the retrieval process ranks evidence relevant to the reference answer |
+| `context_recall` | How much of the reference answer the retrieved evidence supports |
 
-[检索代码](search.py) 在 `return_contexts=True` 时同时返回回答和证据。证据可以来自原文、图谱三元组或社区摘要。没有召回内容时，评测器会放入一条空结果提示，分析分数时应单独检查这些样本。
+With `return_contexts=True`, the [search functions](search.py) return the answer and the evidence used for evaluation. Local search returns source passages, graph triples, and community summaries. Global search returns selected partial answers. DRIFT adds summaries of entity neighborhoods to those partial answers.
 
-## 代码导读
+If retrieval returns no evidence, the evaluator inserts a placeholder so the batch can finish. Inspect those cases separately when interpreting scores. The choice of judge model can also affect the results.
 
-从 [命令入口](main.py) 进入 [入库流程](pipeline.py)，依次查看 [文档切分](chunking.py)、[实体与关系抽取](extract_graph.py)、[图存储](graph_store.py)、[社区划分](community.py) 和 [向量存储](vector_store.py)。检索时可以对照下面的流程图阅读 [三种搜索实现](search.py)。
+## Indexing and retrieval
 
-## 建图与检索流程
+### Indexing
 
-### 索引阶段
+The [command-line interface](main.py) invokes the [ingestion pipeline](pipeline.py) in seven stages.
 
-```
-原始 Markdown
-     ↓ 切分
-   chunks
-     ↓ embedding → Chroma (chunks collection)
-     ↓ 写入 Neo4j Chunk 节点
-     ↓ LLM 抽取实体 + 关系 → Neo4j Entity + RELATED_TO
-     ↓ 导出实体图到 networkx → Louvain 社区检测 → 写回 community_id
-     ↓ 遍历社区 → LLM 生成 title/summary/key_findings → Neo4j Community
-     ↓ 实体名 + 类型 → embedding → Chroma (entities collection)
-   完成
-```
+1. [Load the Markdown files](documents.py) and [split them by heading](chunking.py) at levels two through four. Split oversized sections into overlapping chunks.
+2. Embed the chunks in batches and write their vectors to the Chroma chunk collection.
+3. Store each source passage in a Neo4j `Chunk` node through the [graph store](graph_store.py).
+4. [Extract entities and relationships](extract_graph.py) from each chunk with the chat model. Write `Entity` nodes and `RELATED_TO` relationships to Neo4j.
+5. Export the entity graph to NetworkX, [detect communities](community.py) with the Louvain algorithm, and write each entity’s `community_id` back to Neo4j.
+6. Generate a title, summary, and key findings for each qualifying community. Store the report in a `Community` node.
+7. Embed each entity’s name and type and write the vectors to a separate [Chroma collection](vector_store.py).
 
-实体和关系由模型抽取。更换模型、切分方式或社区参数后，图结构与回答可能变化。
+Changing the extraction model, chunk boundaries, or community settings can change both the graph and the resulting answers.
 
-### 查询阶段
+### Local search
 
-#### Local Search（本地搜索）
-
-适合**实体相关的具体问题**：
-
-```
-问题
-  ↓ embedding → 实体向量库检索 top-K 种子实体
-  ↓ 对每个种子拉 1~2 跳邻居 + 相关三元组
-  ↓ 查所属社区摘要作为背景
-  ↓ 反查关系涉及的原文 chunk
-  ↓ 组装"实体卡 + 关系 + 社区摘要 + 原文"四区上下文
-  ↓ LLM 生成答案
-```
-
-详细流程（标注了对应代码位置）：
+Local search embeds the question and retrieves the nearest seed entities from Chroma. For each seed, it traverses one or two hops in Neo4j. The model receives four groups of evidence covering entities and their neighbors, relationships, community background, and the original passages.
 
 ```mermaid
 flowchart TD
-    Q([问题<br/>main.py --mode local])
-    Q --> Embed[问题向量化<br/>llm_client.embed_text]
-    Embed --> SearchE[查实体向量库<br/>entity_vector_store.search<br/>top_k 种子实体]
-    SearchE --> Seeds[seeds: EntityRecord 列表<br/>例: 陆向晚, 林夏, 周屿]
-    Seeds --> LoopS{对每个种子}
-    LoopS --> GetN[拉邻居 + 关系 + chunk_ids<br/>graph_store.get_entity_neighborhood<br/>1~2 跳]
-GetN --> LoopS
-
-LoopS -- 全部完成 --> Nbhds[neighborhoods 集合]
-
-Nbhds --> ExtractCid[收集所属 community_id]
-ExtractCid --> GetReport[拉社区报告<br/>graph_store.get_community_report]
-GetReport --> Reports[community_reports]
-
-Nbhds --> ExtractCh[收集所有 chunk_ids]
-ExtractCh --> GetChunks[反查原文<br/>graph_store.get_chunks_by_ids]
-GetChunks --> Chunks[chunks]
-
-Nbhds --> Build[组装四区上下文<br/>search.py: _build_local_context]
-Reports --> Build
-Chunks --> Build
-
-Build --> Ctx[context:<br/>种子实体与邻居<br/>+ 实体间关系<br/>+ 相关社区背景<br/>+ 原文证据]
-
-Ctx --> LLM[LLM 生成答案<br/>llm_client.chat]
-LLM --> Ans([最终答案])
-
-style Q fill: #e1f5ff
-style Ans fill:#d4edda
-style Embed fill: #fff3cd
-style LLM fill: #fff3cd
+    Q([Question]) --> Embed["Embed the question<br/>llm_client.embed_text"]
+    Embed --> Seeds["Retrieve the top K seed entities<br/>entity_vector_store.search"]
+    Seeds --> Graph["Expand each seed in Neo4j<br/>graph_store.get_entity_neighborhood"]
+    Graph --> Reports["Look up reports by community ID<br/>graph_store.get_community_report"]
+    Graph --> Chunks["Retrieve source passages by chunk ID<br/>graph_store.get_chunks_by_ids"]
+    Graph --> Context["Assemble the four evidence groups<br/>_build_local_context"]
+    Reports --> Context
+    Chunks --> Context
+    Context --> LLM["Generate the answer<br/>llm_client.chat"]
+    LLM --> Answer([Answer])
 ```
 
-#### Global Search（全局搜索）
+### Global search
 
-适合**全局聚合、主题性问题**——Map-Reduce 范式：
-
-```
-问题
-  ↓ 取所有社区报告
-  ↓ Map：让 LLM 对每份报告评分 + 写部分答案
-  ↓ 过滤低于 GLOBAL_MIN_SCORE 的答案
-  ↓ Reduce：把高分部分答案拼起来让 LLM 综合
-```
-
-查询只读取 Neo4j 里预先生成的社区报告，无需实时计算问题向量。
-
-详细流程：
+Global search uses the community reports stored in Neo4j. It requires no query embedding. During the map phase, the model scores each report and drafts a partial answer. The reduce phase combines up to ten of the highest-scoring responses by default.
 
 ```mermaid
 flowchart TD
-    Q([问题<br/>main.py --mode global])
-    Q --> List[拉所有社区报告<br/>graph_store.list_community_reports]
-    List --> Reports[community_reports]
-    Reports --> LoopMap{Map: 对每份报告}
-    LoopMap --> MapCall[LLM 评分 + 写部分答案<br/>search.py: _map_one_report<br/>返回 score 0-100, partial_answer]
-    MapCall --> LoopMap
-    LoopMap -- 全部完成 --> Partials[partial_answers 集合]
-    Partials --> Filter[保留达到评分阈值的答案]
-    Filter --> Sort[按 score 降序]
-    Sort --> TopN[取前 max_reports_in_reduce 个]
-    TopN --> Concat[拼成 reduce 输入文本]
-    Concat --> Reduce[Reduce: LLM 综合<br/>llm_client.chat]
-    Reduce --> Ans([最终答案])
-    Filter -. 没有任何报告达标 .-> NoMatch([输出: 无相关社区])
-    style Q fill: #e1f5ff
-    style Ans fill: #d4edda
-    style MapCall fill: #fff3cd
-    style Reduce fill: #fff3cd
-    style NoMatch fill: #f8d7da
+    Q([Question]) --> Reports["Read all community reports<br/>graph_store.list_community_reports"]
+    Reports --> Map["Score each report and draft a partial answer<br/>_map_one_report"]
+    Map --> Filter{"Any nonempty answers at or above<br/>GLOBAL_MIN_SCORE?"}
+    Filter -->|No| None([No relevant community report])
+    Filter -->|Yes| Rank["Rank by descending score<br/>Keep up to max_reports_in_reduce"]
+    Rank --> Reduce["Synthesize the selected answers<br/>llm_client.chat"]
+    Reduce --> Answer([Answer])
 ```
 
-#### DRIFT Search（漂移搜索，简化版）
+### Single-pass DRIFT search
 
-介于 Local 和 Global 之间，**先粗后细**：
-
-```
-问题
-  ↓ Global Search → 全局视角的初步答案
-  ↓ LLM 从初步答案中抽出关键实体
-  ↓ 对每个关键实体做 Local Search → 细节
-  ↓ LLM 综合"全局答案 + 局部细节" → 最终答案
-```
-
-完整版 DRIFT 是迭代式的，这里只做一轮。
-
-详细流程（注意它内部完整跑了一次 Global Search）：
+This implementation performs one round of local exploration after a complete global search. The model selects two to four entity names from the preliminary answer. The search combines those names with the original question, retrieves candidate entities, and matches names by normalized equality or substring. The final model call combines the preliminary answer with details from the matched neighborhoods.
 
 ```mermaid
 flowchart TD
-    Q([问题<br/>main.py --mode drift])
-    Q --> Stage1[阶段 1: Global Search]
-    Stage1 --> GS[复用 global_search<br/>所有社区 Map-Reduce]
-    GS --> GAns[global_answer<br/>全局视角初步答案]
-    GAns --> Stage2[阶段 2: 抽关键实体]
-    Q --> Stage2
-    Stage2 --> ExtractKey[LLM 从 global_answer 抽实体<br/>search.py: _extract_key_entities<br/>2~4 个最值得深挖的实体]
-ExtractKey --> KeyNames[key_entity_names<br/>例: 陆向晚, NebulaCore]
-
-KeyNames --> EmbedQ[问题 + 关键实体名向量化]
-EmbedQ --> SearchE[查实体向量库<br/>entity_vector_store.search]
-SearchE --> Candidates[candidate_seeds]
-
-Candidates --> Match{对每个 key_name}
-KeyNames --> Match
-Match --> Fuzzy[模糊匹配到 candidate<br/>search.py: _match_entity_by_name]
-Fuzzy --> GetN[拉邻居<br/>graph_store.get_entity_neighborhood]
-GetN --> Brief[格式化为简短描述<br/>_format_neighborhood_brief]
-Brief --> Match
-
-Match -- 全部完成 --> Details[local_findings<br/>关键实体的局部细节]
-
-Stage3[阶段 3: 综合]
-GAns --> Stage3
-Details --> Stage3
-Q --> Stage3
-Stage3 --> Final[LLM 综合全局答案+局部细节<br/>llm_client.chat]
-Final --> Ans([最终答案])
-
-style Q fill: #e1f5ff
-style Ans fill: #d4edda
-style ExtractKey fill: #fff3cd
-style EmbedQ fill: #fff3cd
-style Final fill: #fff3cd
-style GS fill: #cfe2ff
+    Q([Question]) --> Global["Run global search<br/>global_search"]
+    Global --> Initial["Preliminary answer"]
+    Initial --> Names["Identify key entities<br/>_extract_key_entities"]
+    Q --> Names
+    Names --> Embed["Embed the names and question"]
+    Embed --> Seeds["Retrieve candidate entities<br/>entity_vector_store.search"]
+    Seeds --> Match["Match each name to a candidate<br/>_match_entity_by_name"]
+    Match --> Graph["Expand matching entities<br/>graph_store.get_entity_neighborhood"]
+    Graph --> Details["Summarize each neighborhood<br/>_format_neighborhood_brief"]
+    Details --> Final["Combine the global answer and local evidence<br/>llm_client.chat"]
+    Initial --> Final
+    Q --> Final
+    Final --> Answer([Answer])
 ```
 
-## 常用配置
+## Configuration
 
-| 变量                     | 默认                  | 说明                           |
-|------------------------|---------------------|------------------------------|
-| `CHUNK_SIZE`           | 1200                | 切分长度。过短可能切断关系，过长可能遗漏实体      |
-| `CHUNK_OVERLAP`        | 150                 | 切分重叠                         |
-| `TOP_K`                | 5                   | Local Search 取几个种子实体         |
-| `GRAPH_HOPS`           | 1                   | Local/DRIFT 扩展邻居跳数（1~2）      |
-| `COMMUNITY_MIN_SIZE`   | 2                   | 小于此规模的社区跳过摘要生成               |
-| `GLOBAL_MIN_SCORE`     | 30                  | Global Map 阶段最低相关度评分（0~100）  |
-| `EMBEDDING_BATCH_SIZE` | 32                  | embedding 接口的批次大小            |
-| `CHROMA_COLLECTION`    | `graphrag_chunks`   | chunk 向量 collection 名        |
-| `ENTITY_COLLECTION`    | `graphrag_entities` | 实体向量 collection 名（Local 入口用） |
-| `EVAL_DATASET_PATH`    | `data/sample_docs/starsea_evalset.jsonl` | RAGAS 评估集路径 |
-| `EVAL_CHAT_MODEL`      | 复用 chat 模型       | RAGAS 裁判模型，建议用较强模型        |
-| `EVAL_MAX_WORKERS`     | 2                   | RAGAS 并发数，限流时调小            |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CHUNK_SIZE` | `1200` | Maximum chunk length in characters. Short chunks can separate related facts. Long chunks can make entities harder to extract. |
+| `CHUNK_OVERLAP` | `150` | Number of characters shared by adjacent chunks when splitting oversized sections. Must be smaller than `CHUNK_SIZE`. |
+| `TOP_K` | `5` | Number of seed entities for local search and upper limit on the number of neighborhoods retained by DRIFT. |
+| `GRAPH_HOPS` | `1` | Neighborhood depth for local and DRIFT search, limited to one or two hops. |
+| `COMMUNITY_MIN_SIZE` | `2` | Minimum number of entities required to generate a community report. |
+| `GLOBAL_MIN_SCORE` | `30` | Minimum relevance score on a scale of 0 to 100 for retaining a partial answer. |
+| `EMBEDDING_BATCH_SIZE` | `32` | Number of texts per embedding request during ingestion. |
+| `CHROMA_COLLECTION` | `graphrag_chunks` | Chroma collection for source chunk embeddings. |
+| `ENTITY_COLLECTION` | `graphrag_entities` | Chroma collection for entity embeddings. |
+| `EVAL_DATASET_PATH` | `data/sample_docs/starsea_evalset.jsonl` | Path to the evaluation dataset. |
+| `EVAL_CHAT_MODEL` | `SILICONFLOW_CHAT_MODEL` | Model that judges answers and evidence. Leave empty to reuse the configured chat model. |
+| `EVAL_MAX_WORKERS` | `2` | Concurrent RAGAS workers. Reduce this value if the service rate-limits requests. |
 
----
+## Design trade-offs
 
-## 设计取舍
-
-| 决策    | 选择                     | 为什么                                  |
-|-------|------------------------|--------------------------------------|
-| 关系类型  | 统一用 `RELATED_TO`，语义放属性 | 避免 LLM 输出任意字符串污染 Neo4j schema        |
-| 实体消歧  | 只做 lowercase + 空白归一    | 简单可控，学习目的足够；生产可加向量相似度合并              |
-| 社区算法  | Louvain（networkx 内置）   | 直接使用 NetworkX 内置算法 |
-| 社区层次  | 单层                     | 一篇文档体现不出层次化价值                        |
-| 实体向量库 | 单独 collection          | 跟 chunk 向量库隔离，避免互相干扰                 |
-| 实体描述  | 不抽取                    | 简化抽取 prompt；实体向量只用 name+type         |
-| DRIFT | 简化为一轮                  | 完整迭代版工作量大，一轮已能展示核心思路                 |
+| Decision | Rationale and limitations |
+| --- | --- |
+| Relationship schema | A single `RELATED_TO` type stores the relationship semantics in properties. This keeps model-generated labels out of the Neo4j schema. |
+| Entity resolution | Normalization lowercases names and collapses whitespace. Aliases and spelling variants may remain separate entities. |
+| Community detection | NetworkX provides the Louvain implementation. A single partition keeps the sample graph easy to inspect and omits hierarchical summaries. |
+| Entity indexing | Separate collections keep entity and passage retrieval independent. Entity embeddings use only the name and type, so they carry no descriptive context. |
+| DRIFT search | A single round makes it possible to trace how the global answer guides local retrieval. The implementation has no iterative follow-up or evidence sufficiency check. |
